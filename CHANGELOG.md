@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Support Happ 4.8.6 IPC v2 for Happ and imported VLESS/Shadowsocks keys while preserving
+  legacy IPC. Validate endpoints and bounded frames, negotiate observer/keeper sessions,
+  stage routing assets and keep managed sessions alive.
+- Bind v2 ownership to the keeper/native process generations and exact TUN identity. Disconnect
+  closes only the validated own keeper session; stale state cannot authorize a generic native stop.
+  Keep Keys and Happ attribution separate despite v2's shared `xray-core` process name.
+- Reject terminal Xray events during v2 startup instead of claiming a replacement client's PID.
+- Preserve actionable keeper startup errors until the connecting caller observes them.
+- Match the v2 hello acknowledgement by request id, ignoring preceding push events within the
+  original deadline instead of falsely reporting an accepted handshake as refused.
+- Fence the first v2 keeper claim with parent authorization under the same lock: a cancelled or
+  superseded child cannot recreate state or overwrite a newer Happ/Keys request.
+
+### Changed
+
+- Skip independent Happ/Keys Xray Ping on IPC v2 with an explicit reason; legacy and INCY Ping
+  continue unchanged. Run **Update setup** (or `make install`) after updating the plugin clone.
+
 ## [0.5.1] - 2026-11-23
 
 ### Upgrade notes

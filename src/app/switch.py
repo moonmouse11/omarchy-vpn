@@ -21,6 +21,7 @@ from providers.base import (
     run_helper,
     terminate_registered_subprocesses,
 )
+from providers.happd import ownership
 from providers.keys import KeysProvider
 from vpn_dns import snapshot
 
@@ -701,8 +702,11 @@ def _provider_lockdown_hint(provider, connection: VPNConnection) -> str | None:
 
 
 def _disconnect_active_connections(for_switch: bool) -> tuple[list[str], list[str]]:
-    stopped, failed = [], []
+    stopped: list[str] = []
+    failed: list[str] = []
     lockdown_warnings: list[str] = []
+    for name, result in ownership.cancel_pending():
+        (stopped if result.success else failed).append(f"{name}: pending connection")
     # act on everything, even providers hidden from the menu
     for provider in _provider_pool():
         for conn in active_connections(providers=[provider]):

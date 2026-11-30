@@ -38,6 +38,9 @@ class FakeSock:
     def settimeout(self, _t):
         pass
 
+    def gettimeout(self):
+        return 1.5
+
     def close(self):
         self.closed = True
 

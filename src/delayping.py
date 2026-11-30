@@ -34,6 +34,7 @@ import happmeta
 import lazyimports  # noqa: F401 — registers urllib.request/concurrent.futures lazily
 from providers import happ, keys
 from providers.base import PingTarget
+from providers.happd import ipc
 
 if TYPE_CHECKING:  # loaded lazily at run time, see lazyimports.py
     import concurrent.futures
@@ -275,10 +276,31 @@ def incy_probe(runtime_cfg: dict, url: str, uplink: str | None) -> float | None:
                 proc.wait()
 
 
+def _happ_ping_unavailable() -> str | None:
+    # Endpoint inspection only: an observer/owner session must not occupy v2's sole slot.
+    try:
+        happ.HAPPD_V2_SOCK.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "Happ v2 socket cannot be validated; independent Xray ping unavailable"
+    try:
+        ipc.select_endpoint(happ.HAPPD_SOCK, happ.HAPPD_V2_SOCK)
+    except OSError:
+        return "Happ v2 socket cannot be validated; independent Xray ping unavailable"
+    return "Happ 4.8.6 IPC does not support independent Xray ping processes"
+
+
 def probe(process_id: str, runtime_cfg: dict, url: str, uplink: str | None) -> float | None:
     """Delay through one server, None when it doesn't answer."""
     port = _free_port()
+    reason = _happ_ping_unavailable()
+    if reason:
+        raise OSError(reason)
     sock = happ._open_session()
+    if getattr(sock, "protocol", "legacy") == "v2":
+        sock.close()
+        raise OSError("Happ 4.8.6 IPC does not support independent Xray ping processes")
     try:
         if not _start(sock, process_id, probe_config(runtime_cfg, port, uplink)):
             return None
@@ -398,6 +420,10 @@ def run(
             on_progress(count, total)
 
     def one_happ(name: str, cfg: dict) -> None:
+        reason = _happ_ping_unavailable()
+        if reason:
+            finished(name, {"ms": None, "at": time.time(), SKIPPED: True, "reason": reason})
+            return
         with lock:
             slot = slots.pop()
         try:

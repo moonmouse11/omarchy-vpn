@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Support Happ 4.8.6 IPC v2 for Happ and imported VLESS/Shadowsocks keys while preserving
+  legacy IPC. Validate endpoints and bounded frames, negotiate observer/keeper sessions,
+  stage routing assets and keep managed sessions alive.
+- Bind v2 ownership to the keeper/native process generations and exact TUN identity. Disconnect
+  closes only the validated own keeper session; stale state cannot authorize a generic native stop.
+  Keep Keys and Happ attribution separate despite v2's shared `xray-core` process name.
+- Reject terminal Xray events during v2 startup instead of claiming a replacement client's PID.
+- Preserve actionable keeper startup errors until the connecting caller observes them.
+- Match the v2 hello acknowledgement by request id, ignoring preceding push events within the
+  original deadline instead of falsely reporting an accepted handshake as refused.
+- Fence the first v2 keeper claim with parent authorization under the same lock: a cancelled or
+  superseded child cannot recreate state or overwrite a newer Happ/Keys request.
+
+### Changed
+
+- Skip independent Happ/Keys Xray Ping on IPC v2 with an explicit reason; legacy and INCY Ping
+  continue unchanged. Run **Update setup** (or `make install`) after updating the plugin clone.
+
+## [0.5.1] - 2026-11-23
+
+### Upgrade notes
+
+Run **Update setup** in the panel (or `make install`) after updating. This copies the hardened
+backend and restarts the shell; updating the plugin clone alone does not update installed backend
+files. Existing profiles, keys, subscriptions, favourites and recent connections are retained.
+
+### Security
+
+- Bind the unauthenticated local Xray SOCKS and HTTP inbounds to `127.0.0.1`; the TUN inbound
+  remains unchanged. Generated Happ and key configurations are covered by the pinned Xray suite.
+- Preserve `bindings.lua` when the managed marker block is malformed, duplicated, reversed or
+  nested. Installer replacement and uninstall removal validate one complete pair before an atomic
+  update, retaining unrelated bytes, file mode and symlinked dotfiles.
+- Route server-filter, custom speed-test URL and key/path paste through a fixed `wl-paste` command
+  with one two-second deadline and byte limits of 4 KiB, 8 KiB and 64 KiB. Ctrl+V, Shift+Insert,
+  right-click and middle-click cannot bypass the bounded reader; stale results cannot overwrite a
+  newer request, and imported keys remain masked and leave QML over stdin rather than argv.
+- Retain the 16 MiB subscription response limit introduced in 0.5.0: the bound is applied before
+  decoding, oversized responses are not retried and the last valid cache is preserved.
+
+### Tests
+
+- Extend the disposable Omarchy VM gate with real Ctrl+V and Shift+Insert input, oversized and
+  stalled clipboard transfers, focus recovery, URL/key fields and secret-argv/log checks.
+- Add generated-config regressions for loopback-only Xray proxies and installer/uninstaller tests
+  for every malformed marker shape, symlink preservation and atomic replacement.
+
 ## [0.5.0] - 2026-11-20
 
 ### Upgrade notes

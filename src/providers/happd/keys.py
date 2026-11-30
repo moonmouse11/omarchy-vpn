@@ -35,6 +35,7 @@ import logutil
 from providers.common.types import ActionResult, PingTarget, VPNConnection, VPNProvider
 
 from . import happ as _happ_impl
+from . import ownership
 
 IFACES = {"ss": "keys-ss-tun0", "vless": "keys-vless-tun0"}  # ≤15 chars (kernel IFNAMSIZ)
 LABELS = {"ss": "Shadowsocks", "vless": "VLESS"}
@@ -459,6 +460,9 @@ def _iface_exists(name: str) -> bool:
 
 
 def _write_keeper_state(state_path: Path, state: dict, own: bool = False) -> None:
+    if own and state.get("protocol") == "v2":
+        ownership.write_owned(state_path, state)
+        return
     if own:
         current = _read_keeper_state(state_path)
         if current is not None and current.get("pid", state["pid"]) != state["pid"]:
@@ -487,14 +491,24 @@ def run_keeper(kind: str, server_id: str) -> None:
     process_id, iface, state_path = pub._kind_meta(kind)
     logutil.log(f"keys keeper: starting ({kind} {server_id})")
     state: dict = {"status": "connecting", "pid": os.getpid(), "server": server_id}
-    _write_keeper_state(state_path, state)  # unconditional first claim
+    if _happ_impl._v2_selected() or os.environ.get(ownership.CLAIM_ENV) == "1":
+        state.update(
+            protocol="v2",
+            keeper_start=ownership.process_start(os.getpid()),
+            kind=kind,
+            interface=iface,
+        )
+        if not ownership.claim(state_path, state):
+            return  # cancelled/replaced even before our first claim
+    else:
+        _write_keeper_state(state_path, state)  # retain legacy first-claim behavior
     attempts = 0
     exit_reason = "unknown"
     try:
         server = next((s for s in pub._load_servers() if s.get("uid") == server_id), None)
         if server is None:
             state.update(status="error", message="server not found in store")
-            _write_keeper_state(state_path, state)
+            _write_keeper_state(state_path, state, own=state.get("protocol") == "v2")
             return
         cfg = pub._build_xray_config(server)
         if reason := pub.xray_config_error(cfg, pub._routing_asset_dir()):
@@ -514,39 +528,27 @@ def run_keeper(kind: str, server_id: str) -> None:
             sock = pub._open_session()
             try:
                 request_id = f"wm-keys-{pub.time.time_ns()}"
-                params: dict = {
-                    "action": "start",
-                    "arguments": [],
-                    "executable": str(XRAY_BIN),
-                    "process-id": process_id,
-                    "request-id": request_id,
-                    "stdin-data": json.dumps(cfg),
-                }
-                asset_dir = pub._routing_asset_dir()
-                if asset_dir:
-                    params["environment"] = {"XRAY_LOCATION_ASSET": str(asset_dir)}
-                pub._send_frame(sock, params)
-
-                deadline = pub.time.time() + XRAY_TIMEOUT
-                while pub.time.time() < deadline:
-                    try:
-                        frame = pub._recv_frame(sock)
-                    except TimeoutError:
-                        # slow happd: a socket timeout must consume the ack
-                        # budget, not kill the keeper
-                        continue
-                    if frame and frame.get("request-id") == request_id:
-                        if frame.get("status") in ("started", "success"):
-                            break
-                        state.update(status="error", message=frame.get("error", str(frame)))
-                        _write_keeper_state(state_path, state, own=True)
-                        return
-                else:
-                    state.update(status="error", message="no response from happd")
-                    _write_keeper_state(state_path, state, own=True)
-                    return
-
-                state.update(status="connected", server=server["name"])
+                if getattr(sock, "protocol", "legacy") == "v2":
+                    state["protocol"] = "v2"
+                native_id = _happ_impl.start_xray(
+                    sock,
+                    process_id,
+                    cfg,
+                    request_id,
+                    pub._routing_asset_dir(),
+                    hooks=pub,
+                    owns_state=lambda: (
+                        (_read_keeper_state(state_path) or {}).get("pid") == os.getpid()
+                    ),
+                )
+                if state.get("protocol") == "v2":
+                    ownership.bind(
+                        sock,
+                        state,
+                        iface,
+                        lambda: (_read_keeper_state(state_path) or {}).get("pid") == os.getpid(),
+                    )
+                state.update(status="connected", server=server["name"], kind=kind, uid=server_id)
                 _write_keeper_state(state_path, state, own=True)
                 logutil.log(
                     f"keys keeper: connected ({server['name']})"
@@ -557,7 +559,7 @@ def run_keeper(kind: str, server_id: str) -> None:
                 exit_reason, died = pub._hold_session(
                     sock,
                     iface,
-                    process_id,
+                    native_id,
                     owns_state=lambda: (
                         (_read_keeper_state(state_path) or {}).get("pid") == os.getpid()
                     ),
@@ -575,6 +577,9 @@ def run_keeper(kind: str, server_id: str) -> None:
                     "— see vpn-manager.log / journalctl -u happd",
                 )
                 break
+            if state.get("protocol") == "v2":
+                state["status"] = "connecting"  # switch teardown must see a sleeping re-arm
+                _write_keeper_state(state_path, state, own=True)
             logutil.log(f"keys keeper: xray died unexpectedly, re-arming in {backoff:.0f}s")
             pub.time.sleep(backoff)
             backoff = min(backoff * 3, 30)
@@ -622,10 +627,14 @@ class KeysProvider(VPNProvider):
         pub = _pub()
         process_id, iface, state_path = pub._kind_meta(self._kind)
         tun = Path(f"/sys/class/net/{iface}")
-        up = process_id in pub._daemon_running_processes() or tun.exists()
+        state = _read_keeper_state(state_path)
+        up = (
+            state.get("kind") == self._kind and ownership.owns_native(state, interface=iface)
+            if state and state.get("protocol") == "v2"
+            else process_id in pub._daemon_running_processes() or tun.exists()
+        )
         if not up:
             return []
-        state = _read_keeper_state(state_path)
         if not state or state.get("status") not in ("connected", "connecting"):
             return []
         server = state.get("server")
@@ -647,13 +656,15 @@ class KeysProvider(VPNProvider):
         if not servers:
             return []
         active_name = None
-        if (
-            process_id in pub._daemon_running_processes()
+        state = _read_keeper_state(state_path)
+        up = (
+            state.get("kind") == self._kind and ownership.owns_native(state, interface=iface)
+            if state and state.get("protocol") == "v2"
+            else process_id in pub._daemon_running_processes()
             or Path(f"/sys/class/net/{iface}").exists()
-        ):
-            state = _read_keeper_state(state_path)
-            if state and state.get("status") in ("connected", "connecting"):
-                active_name = state.get("server")
+        )
+        if up and state and state.get("status") in ("connected", "connecting"):
+            active_name = state.get("server")
         return [
             VPNConnection(
                 name=s["name"],
@@ -678,20 +689,29 @@ class KeysProvider(VPNProvider):
         server = pub._find_server(connection.name)
         if server is None or server.get("kind") != self._kind:
             return ActionResult(False, f"Unknown {self.name} server: {connection.name}")
-        self._stop_running()  # one server per protocol at a time
-        return self._headless_connect(server["uid"])
+        try:
+            self._stop_running()  # one server per protocol at a time
+            return self._headless_connect(server["uid"])
+        except OSError as error:
+            return ActionResult(False, str(error))
 
     def _headless_connect(self, server_id: str) -> ActionResult:
         pub = _pub()
-        _, _, state_path = pub._kind_meta(self._kind)
-        state_path.unlink(missing_ok=True)
+        _, iface, state_path = pub._kind_meta(self._kind)
         manager = Path(__file__).resolve().parent.parent.parent / "vpn_manager.py"
-        keeper = pub.subprocess.Popen(
-            [sys.executable, str(manager), "--keys-keeper", self._kind, server_id],
-            stdout=pub.subprocess.DEVNULL,
-            stderr=pub.subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        cmd = [sys.executable, str(manager), "--keys-keeper", self._kind, server_id]
+        if _happ_impl._v2_selected():
+            keeper = ownership.spawn_keeper(
+                state_path, cmd, pub.subprocess.Popen, kind=self._kind, interface=iface
+            )
+        else:
+            state_path.unlink(missing_ok=True)
+            keeper = pub.subprocess.Popen(
+                cmd,
+                stdout=pub.subprocess.DEVNULL,
+                stderr=pub.subprocess.DEVNULL,
+                start_new_session=True,
+            )
         try:
             # happd can be slow to ack
             return self._await_keeper(state_path, pub.time.time() + 25, keeper.pid)
@@ -708,13 +728,27 @@ class KeysProvider(VPNProvider):
                 if state.get("status") == "error":
                     return ActionResult(False, state.get("message", "keeper error"))
                 if state.get("status") == "exited":
-                    return ActionResult(False, "keeper exited before connecting — see log")
+                    return ActionResult(
+                        False, state.get("message", "keeper exited before connecting — see log")
+                    )
             pub.time.sleep(0.2)
         return ActionResult(False, "keeper timeout — see log")
 
     def _stop_running(self) -> None:
         pub = _pub()
-        process_id, iface, _ = pub._kind_meta(self._kind)
+        process_id, iface, state_path = pub._kind_meta(self._kind)
+        state = _read_keeper_state(state_path)
+        if _happ_impl._v2_selected() or (state or {}).get("protocol") == "v2":
+            if (
+                state
+                and state.get("kind") == self._kind
+                and ownership.owns_native(state, interface=iface)
+            ):
+                result = ownership.stop_owned(state_path, interface=iface)
+                if not result.success:
+                    raise OSError(result.message)
+                pub._invalidate_procs_cache()
+            return
         if process_id not in pub._daemon_running_processes(fresh=True):
             return
         pub._daemon_request("stop", **{"process-id": process_id})
@@ -731,6 +765,13 @@ class KeysProvider(VPNProvider):
         # failed stop cannot leave a sleeping keeper behind to resurrect.
         pub = _pub()
         process_id, _, state_path = pub._kind_meta(self._kind)
+        if (
+            _happ_impl._v2_selected()
+            or (_read_keeper_state(state_path) or {}).get("protocol") == "v2"
+        ):
+            result = ownership.stop_owned(state_path, interface=self.tunnel_iface)
+            pub._invalidate_procs_cache()
+            return result
         state_path.unlink(missing_ok=True)
         if process_id not in pub._daemon_running_processes(fresh=True):
             return ActionResult(success=False, message=f"{self.name} is not connected")

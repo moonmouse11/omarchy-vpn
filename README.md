@@ -169,6 +169,24 @@ The rules don't survive a reboot.
 Usually nothing to do: subscriptions are fetched the way the Happ app fetches them, as the same
 device, so no extra device slot is used.
 
+### Happ daemon compatibility
+
+Legacy Happ IPC remains supported. Happ **4.8.6** uses IPC v2 and its bundled **Xray 26.10.31**;
+Happ and imported VLESS/Shadowsocks keys share its single managed `xray-core` slot. Disconnect
+uses the validated plugin keeper's own session, never a generic stop of somebody else's slot.
+A connection owned by the Happ app must be disconnected there first. Missing/stale ownership,
+untrusted sockets and unverified newer v2 daemon versions are refused rather than downgraded.
+Use one controller at a time: happd has no atomic slot reservation. The plugin checks the slot
+again after geo staging, but its switch lock cannot serialize simultaneous starts from the GUI.
+
+**Happ/Keys Ping is temporarily unavailable on v2**: independent probe processes cannot safely
+share that slot. The list shows a skipped result and the notification explains why. Legacy Happ
+and INCY Ping are unchanged; no TCP latency is substituted for a tunnel measurement.
+
+After installing this compatibility update, run **Update setup** (or `make install`) to copy the
+backend; updating the plugin clone alone is insufficient. Stored keys, profiles and subscriptions
+are unchanged. Upstream Xray configuration restrictions still apply and are reported at startup.
+
 If a provider still refuses (device limit, unsupported client), the server list shows
 `<provider> · ⚠ <its message>` — free a device slot with your provider. If a provider needs
 other request headers, put them in `~/.config/happ-capture/headers.json` as one JSON object

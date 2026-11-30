@@ -28,14 +28,14 @@ Headless connect: the GUI builds an xray config in memory and sends it as
 and status always work headless via happd.
 """
 
+import base64
 import contextlib
 import json
 import os
 import socket
-import stat
-import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import fsutil
@@ -43,9 +43,11 @@ import happmeta
 import logutil
 import notifyutil
 from providers.common.types import ActionResult, VPNConnection, VPNProvider
+from providers.happd import ipc, ownership
 
-# Happ hardcodes this path; every connect checks _sock_is_trusted() first.
+# Keep the legacy patch target; shared IPC validates both upstream endpoints.
 HAPPD_SOCK = Path("/tmp/happd.sock")  # noqa: S108  # NOSONAR
+HAPPD_V2_SOCK = ipc.V2_SOCKET
 GUI_CONFIG = Path.home() / ".config" / "Happ.conf"
 IFACE_PREFIX = "happ-"
 XRAY_BIN = Path("/opt/happ/bin/core/xray")
@@ -74,67 +76,38 @@ def _run(cmd: list[str]) -> tuple[int, str]:
     return result.returncode, output
 
 
-def _sock_is_trusted(path: Path) -> bool:
-    """The temp dir is world-writable: another local user could pre-create a path
-    there before happd starts (or replace it after) and have our client
-    hand it whatever happd would normally see. Refuse anything that isn't
-    an actual socket owned by us or root."""
-    try:
-        st = path.lstat()  # lstat: a symlink to elsewhere must not be trusted either
-    except OSError:
-        return False
-    return stat.S_ISSOCK(st.st_mode) and st.st_uid in (0, os.getuid())
-
-
 def _daemon_request(action: str, **params) -> dict | None:
     """Send one framed JSON request to happd and return its response.
 
     Returns None if the daemon is unreachable or times out.
     """
-    if not _sock_is_trusted(HAPPD_SOCK):
-        return None
-
+    pub = _pub()
+    sock = None
+    deadline = time.monotonic() + pub.SOCKET_TIMEOUT
     try:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(SOCKET_TIMEOUT)
-        sock.connect(str(HAPPD_SOCK))
-    except OSError:
-        return None
-
-    def recv_frame() -> dict | None:
-        hdr = b""
-        while len(hdr) < 4:
-            chunk = sock.recv(4 - len(hdr))
-            if not chunk:
-                return None
-            hdr += chunk
-        (length,) = struct.unpack(">I", hdr)
-        body = b""
-        while len(body) < length:
-            chunk = sock.recv(length - len(body))
-            if not chunk:
-                return None
-            body += chunk
-        try:
-            return json.loads(body)
-        except json.JSONDecodeError:
-            return None
-
-    try:
-        payload = json.dumps({"action": action, **params}).encode()
-        sock.sendall(struct.pack(">I", len(payload)) + payload)
-        while True:
-            resp = recv_frame()
-            if resp is None:
-                return None
-            # skip daemon-initiated events (they have "event" and no "status")
-            if "event" in resp and "status" not in resp:
+        sock = ipc.open_session(
+            pub.HAPPD_SOCK,
+            pub.HAPPD_V2_SOCK,
+            observer=action in ("list", "status", "get-privilege"),
+            timeout=max(0.001, deadline - time.monotonic()),
+        )
+        request_id = f"wm-request-{time.time_ns()}"
+        sock.settimeout(max(0.001, deadline - time.monotonic()))
+        ipc.send_frame(sock, {"action": action, "request-id": request_id, **params})
+        while time.monotonic() < deadline:
+            resp = ipc.read_frame(sock, deadline)
+            allowed_ids = (
+                (request_id,) if getattr(sock, "protocol", "legacy") == "v2" else (None, request_id)
+            )
+            if "event" in resp or resp.get("request-id") not in allowed_ids:
                 continue
             return resp
-    except TimeoutError, OSError:
+    except OSError:
         return None
     finally:
-        sock.close()
+        if sock is not None:
+            sock.close()
+    return None
 
 
 def _daemon_running_processes(fresh: bool = False) -> list[str]:
@@ -195,6 +168,18 @@ def _happ_processes(fresh: bool = False) -> list[str]:
         procs = procs_fn(fresh=fresh)
     else:
         procs = _daemon_running_processes(fresh=fresh)
+    if "xray-core" in procs:
+        from providers import keys  # noqa: PLC0415 — providers share the v2 native slot
+
+        for kind in ("ss", "vless"):
+            state = keys._read_keeper_state(keys._kind_meta(kind)[2])
+            if (
+                state
+                and state.get("kind") == kind
+                and ownership.owns_native(state, interface=keys._kind_meta(kind)[1])
+            ):
+                procs = [p for p in procs if p != "xray-core"]
+                break
     return [p for p in procs if not p.startswith((KEYS_PROCESS_PREFIX, PING_PROCESS_PREFIX))]
 
 
@@ -336,6 +321,8 @@ def app_owns_connection() -> bool:
     xray has no kill switch mark, no DNS routing of ours); the panel says
     so instead of passing it off as its own."""
     state = _read_keeper_state()
+    if state and state.get("protocol") == "v2":
+        return not ownership.owns_native(state)
     pid = state.get("pid") if state else None
     if not isinstance(pid, int) or pid <= 0:
         return True
@@ -378,24 +365,35 @@ def _write_own_keeper_state(state: dict) -> None:
     freely replaceable. (Read-check-write is not atomic; the window is a
     menu-action timescale race, acceptable here.)"""
     pub = _pub()
+    if state.get("protocol") == "v2":
+        ownership.write_owned(pub.KEEPER_STATE, state)
+        return
     current = pub._read_keeper_state()
     if current is not None and current.get("pid", state["pid"]) != state["pid"]:
         return
     pub._write_keeper_state(state)
 
 
+def _v2_selected() -> bool:
+    # A present but invalid v2 endpoint must never permit a legacy stop.
+    try:
+        _pub().HAPPD_V2_SOCK.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _open_session() -> socket.socket:
-    if not _sock_is_trusted(HAPPD_SOCK):
-        raise OSError(f"refusing to use untrusted socket at {HAPPD_SOCK}")
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(SOCKET_TIMEOUT)
-    sock.connect(str(HAPPD_SOCK))
-    return sock
+    pub = _pub()
+    return ipc.open_session(
+        pub.HAPPD_SOCK, pub.HAPPD_V2_SOCK, observer=False, timeout=pub.SOCKET_TIMEOUT
+    )
 
 
 def _send_frame(sock: socket.socket, frame: dict) -> None:
-    payload = json.dumps(frame).encode()
-    sock.sendall(struct.pack(">I", len(payload)) + payload)
+    ipc.send_frame(sock, frame)
 
 
 def _iface_exists(name: str) -> bool:
@@ -405,23 +403,136 @@ def _iface_exists(name: str) -> bool:
 def _recv_frame(sock: socket.socket) -> dict | None:
     """One framed JSON message; None on malformed payload. Raises OSError/
     socket.timeout on connection problems."""
-    hdr = b""
-    while len(hdr) < 4:
-        chunk = sock.recv(4 - len(hdr))
-        if not chunk:
-            raise ConnectionError("happd closed the connection")
-        hdr += chunk
-    (length,) = struct.unpack(">I", hdr)
-    body = b""
-    while len(body) < length:
-        chunk = sock.recv(length - len(body))
-        if not chunk:
-            raise ConnectionError("happd closed the connection")
-        body += chunk
     try:
-        return json.loads(body)
-    except json.JSONDecodeError:
+        return ipc.read_frame(sock, time.monotonic() + (sock.gettimeout() or SOCKET_TIMEOUT))
+    except ipc.JSONFrameError:
         return None
+
+
+def start_xray(
+    sock,
+    process_id: str,
+    config: dict,
+    request_id: str,
+    asset_dir: Path | None,
+    *,
+    hooks=None,
+    owns_state=None,
+) -> str:
+    """Keep shim hooks and legacy frames; v2 accepts only a fixed managed provider."""
+    hooks = hooks or _pub()
+    deadline = time.monotonic() + XRAY_TIMEOUT
+
+    def request(frame: dict) -> dict:
+        if v2 and owns_state is not None and not owns_state():
+            raise OSError("Happ keeper superseded before managed start")
+        hooks._send_frame(sock, frame)
+        while time.monotonic() < deadline:
+            if v2 and owns_state is not None and not owns_state():
+                raise OSError("Happ keeper superseded during managed start")
+            sock.settimeout(min(SOCKET_TIMEOUT, max(0.001, deadline - time.monotonic())))
+            try:
+                reply = hooks._recv_frame(sock)
+            except TimeoutError:
+                continue
+            if (
+                v2
+                and reply
+                and reply.get("event") in ("finished", "stopped")
+                and reply.get("process-id", "xray-core") == "xray-core"
+            ):
+                # A subsequent global list may describe another client's replacement.
+                raise OSError("Happ managed Xray ended during startup")
+            if reply and reply.get("request-id") == frame["request-id"] and "event" not in reply:
+                return reply
+        raise TimeoutError("no response from happd")
+
+    v2 = getattr(sock, "protocol", "legacy") == "v2"
+    if v2:
+        current = request({"action": "list", "request-id": request_id + "-vacant"})
+        if current.get("status") != "success" or any(
+            p.get("running") and p.get("process-id") == "xray-core"
+            for p in current.get("processes", [])
+        ):
+            raise OSError("Happ already owns xray-core; disconnect it in its owning app first")
+        staged = False
+        if asset_dir:
+            for asset in ("geoip", "geosite"):
+                path = asset_dir / f"{asset}.dat"
+                if not path.exists():
+                    continue
+                size = path.stat().st_size
+                if not 0 < size <= 64 * 1024 * 1024:
+                    raise OSError("Happ routing asset is empty or too large")
+                with path.open("rb") as source:
+                    offset = 0
+                    while offset < size:
+                        # v2 caps base64 at 256 KiB, hence at most 192 KiB decoded.
+                        chunk = source.read(min(192 * 1024, size - offset))
+                        if not chunk:
+                            raise OSError("Happ routing asset changed during transfer")
+                        reply = request(
+                            {
+                                "action": "stage-xray-geo",
+                                "asset": asset,
+                                "offset": offset,
+                                "length": size,
+                                "data": base64.b64encode(chunk).decode(),
+                                "request-id": f"{request_id}-{asset}-{offset}",
+                            }
+                        )
+                        if reply.get("status") != "success":
+                            raise OSError("Happ refused routing asset transfer")
+                        offset += len(chunk)
+                staged = True
+        params: dict = {
+            "action": "start-managed",
+            "provider": "xray-core",
+            "config": config,
+            "request-id": request_id,
+        }
+        if staged:
+            # shortcut: happd has no atomic vacant-slot start; cross-app races need upstream CAS.
+            current = request({"action": "list", "request-id": request_id + "-ready"})
+            if current.get("status") != "success" or any(
+                p.get("running") and p.get("process-id") == "xray-core"
+                for p in current.get("processes", [])
+            ):
+                raise OSError("Happ xray-core was taken by another client during setup")
+            params["staged-geo"] = True
+    else:
+        params = {
+            "action": "start",
+            "arguments": [],
+            "executable": str(hooks.XRAY_BIN),
+            "process-id": process_id,
+            "request-id": request_id,
+            "stdin-data": json.dumps(config),
+        }
+        if asset_dir:
+            params["environment"] = {"XRAY_LOCATION_ASSET": str(asset_dir)}
+    reply = request(params)
+    if reply.get("status") not in ("started", "success"):
+        raise OSError(
+            "Happ refused managed Xray start"
+            if v2
+            else reply.get("error", "happd refused Xray start")
+        )
+    if v2:
+        identity = request({"action": "list", "request-id": request_id + "-identity"})
+        pid = next(
+            (
+                p.get("pid")
+                for p in identity.get("processes", [])
+                if p.get("process-id") == "xray-core" and p.get("running")
+            ),
+            None,
+        )
+        if type(pid) is not int or pid <= 0:
+            raise OSError("Happ did not report the managed Xray process identity")
+        sock.native_pid = pid
+        return "xray-core"
+    return process_id
 
 
 SIGTERM_EXIT = "15"  # happd's "finished" data for a process it was asked to stop
@@ -444,7 +555,16 @@ def _hold_session(
     one whatever happd says."""
     pub = _pub()
     iface_exists = iface_exists or pub._iface_exists
+    v2 = getattr(sock, "protocol", "legacy") == "v2"
+    heartbeat_at = time.monotonic() + 10
     while True:
+        if v2:
+            if not owns_state():
+                return "superseded (state owned by another keeper)", False
+            if time.monotonic() >= heartbeat_at:
+                pub._send_frame(sock, {"action": "heartbeat"})
+                heartbeat_at = time.monotonic() + 10
+            sock.settimeout(1)
         try:
             frame = pub._recv_frame(sock)
         except TimeoutError:
@@ -459,7 +579,7 @@ def _hold_session(
         if event == "stopped":  # happd < 4.5.2
             return "happd sent stopped", False
         if event == "finished":
-            if str(frame.get("data")) == SIGTERM_EXIT:
+            if str(frame.get("data")) == SIGTERM_EXIT or (v2 and str(frame.get("data")) == "0"):
                 return "xray stopped on request (SIGTERM)", False
             return f"xray exited on its own ({frame.get('data')})", True
 
@@ -483,11 +603,12 @@ def run_keeper(server_name: str | None = None, provider_id: str | None = None) -
     pub = _pub()
     logutil.log(f"keeper: starting ({server_name or 'last server'})")
     state: dict = {"status": "connecting", "pid": os.getpid()}
-    # Unconditional claim: _headless_connect just unlinked KEEPER_STATE and
-    # designated this process, so a stale keeper's error/"exited" writes must
-    # not win the file in the gap between unlink and this first write —
-    # otherwise every later state of ours gets dropped (guarded by pid).
-    pub._write_keeper_state(state)
+    if _v2_selected() or os.environ.get(ownership.CLAIM_ENV) == "1":
+        state.update(protocol="v2", keeper_start=ownership.process_start(os.getpid()))
+        if not ownership.claim(pub.KEEPER_STATE, state):
+            return  # cancelled/replaced even before our first claim
+    else:
+        pub._write_keeper_state(state)  # retain legacy first-claim behavior
     try:
         cfg = happmeta.resolve_config(
             server_name or (_last_server_name() or ""),
@@ -520,38 +641,19 @@ def run_keeper(server_name: str | None = None, provider_id: str | None = None) -
             sock = pub._open_session()
             try:
                 request_id = f"wm-{pub.time.time_ns()}"
-                params: dict = {
-                    "action": "start",
-                    "arguments": [],
-                    "executable": str(pub.XRAY_BIN),
-                    "process-id": "xray-core",
-                    "request-id": request_id,
-                    "stdin-data": json.dumps(cfg),
-                }
-                asset_dir = pub._routing_asset_dir()
-                if asset_dir:
-                    params["environment"] = {"XRAY_LOCATION_ASSET": str(asset_dir)}
-                pub._send_frame(sock, params)
-
-                deadline = pub.time.time() + pub.XRAY_TIMEOUT
-                while pub.time.time() < deadline:
-                    try:
-                        frame = pub._recv_frame(sock)
-                    except TimeoutError:
-                        # slow happd: a socket timeout must consume the ack
-                        # budget, not kill the keeper
-                        continue
-                    if frame and frame.get("request-id") == request_id:
-                        if frame.get("status") in ("started", "success"):
-                            break
-                        state.update(status="error", message=frame.get("error", str(frame)))
-                        pub._write_own_keeper_state(state)
-                        return
-                else:
-                    state.update(status="error", message="no response from happd")
-                    pub._write_own_keeper_state(state)
-                    return
-
+                if getattr(sock, "protocol", "legacy") == "v2":
+                    state["protocol"] = "v2"
+                native_id = start_xray(
+                    sock,
+                    "xray-core",
+                    cfg,
+                    request_id,
+                    pub._routing_asset_dir(),
+                    hooks=pub,
+                    owns_state=_owns_keeper_state,
+                )
+                if state.get("protocol") == "v2":
+                    ownership.bind(sock, state, iface, _owns_keeper_state)
                 state.update(status="connected", server=cfg.get("remarks"), provider_id=provider_id)
                 pub._write_own_keeper_state(state)
                 logutil.log(
@@ -561,7 +663,7 @@ def run_keeper(server_name: str | None = None, provider_id: str | None = None) -
 
                 # Hold the session open; exit when the tunnel disappears.
                 sock.settimeout(15)
-                exit_reason, died = pub._hold_session(sock, iface, "xray-core", _owns_keeper_state)
+                exit_reason, died = pub._hold_session(sock, iface, native_id, _owns_keeper_state)
             finally:
                 sock.close()
             logutil.log(f"keeper: tunnel ended: {exit_reason}")
@@ -574,6 +676,9 @@ def run_keeper(server_name: str | None = None, provider_id: str | None = None) -
                     f"{attempts} attempts — see vpn-manager.log / journalctl -u happd",
                 )
                 break
+            if state.get("protocol") == "v2":
+                state["status"] = "connecting"  # switch teardown must see a sleeping re-arm
+                pub._write_own_keeper_state(state)
             logutil.log(f"keeper: xray died unexpectedly, re-arming in {backoff:.0f}s")
             pub.time.sleep(backoff)
             backoff = min(backoff * 3, 30)
@@ -739,8 +844,11 @@ class HappProvider(VPNProvider):
         cfg = happmeta.resolve_config(connection.name, allow_fetch=False, provider_id=sub_id)
         headless_error = None
         if cfg is not None:
-            self._stop_running()  # switch servers if something else is up
-            result = self._headless_connect(cfg.get("remarks") or connection.name, sub_id)
+            try:
+                self._stop_running()  # switch servers if something else is up
+                result = self._headless_connect(cfg.get("remarks") or connection.name, sub_id)
+            except OSError as error:
+                return ActionResult(False, str(error))
             if result.success:
                 return result
             headless_error = result.message
@@ -759,6 +867,12 @@ class HappProvider(VPNProvider):
         """Stop managed processes and wait for the tunnel to come down
         (used when switching servers)."""
         pub = _pub()
+        if _v2_selected():
+            result = ownership.stop_owned(pub.KEEPER_STATE)
+            if not result.success and _happ_processes(fresh=True):
+                raise OSError(result.message)
+            pub._invalidate_procs_cache()
+            return
         processes = _happ_processes(fresh=True)
         if not processes:
             return
@@ -777,17 +891,20 @@ class HappProvider(VPNProvider):
         The keeper allows 20 s for happd's start ack before it reports an
         error, so poll a while longer (25 s) before giving up ourselves."""
         pub = _pub()
-        pub.KEEPER_STATE.unlink(missing_ok=True)
         manager = Path(__file__).resolve().parent.parent.parent / "vpn_manager.py"
         cmd = [sys.executable, str(manager), "--happ-keeper", server_name]
         if provider_id:
             cmd.append(provider_id)
-        keeper = pub.subprocess.Popen(
-            cmd,
-            stdout=pub.subprocess.DEVNULL,
-            stderr=pub.subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        if _v2_selected():
+            keeper = ownership.spawn_keeper(pub.KEEPER_STATE, cmd, pub.subprocess.Popen)
+        else:
+            pub.KEEPER_STATE.unlink(missing_ok=True)
+            keeper = pub.subprocess.Popen(
+                cmd,
+                stdout=pub.subprocess.DEVNULL,
+                stderr=pub.subprocess.DEVNULL,
+                start_new_session=True,
+            )
         deadline = pub.time.time() + 25  # happd can be slow to ack
         try:
             return self._await_keeper(deadline, keeper.pid)
@@ -806,7 +923,9 @@ class HappProvider(VPNProvider):
                 if state.get("status") == "error":
                     return ActionResult(False, state.get("message", "keeper error"))
                 if state.get("status") == "exited":
-                    return ActionResult(False, "keeper exited before connecting — see log")
+                    return ActionResult(
+                        False, state.get("message", "keeper exited before connecting — see log")
+                    )
             pub.time.sleep(0.2)
         return ActionResult(False, "keeper timeout — see log")
 
@@ -815,6 +934,10 @@ class HappProvider(VPNProvider):
         # sleeping between re-arm attempts — do it FIRST so even a failed
         # stop cannot leave a sleeping keeper behind to resurrect.
         pub = _pub()
+        if _v2_selected() or (pub._read_keeper_state() or {}).get("protocol") == "v2":
+            result = ownership.stop_owned(pub.KEEPER_STATE)
+            pub._invalidate_procs_cache()
+            return result
         pub.KEEPER_STATE.unlink(missing_ok=True)
         processes = _happ_processes(fresh=True)
         if not processes:

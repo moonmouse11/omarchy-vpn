@@ -139,6 +139,11 @@ def ping_now(scope: dict | None = None) -> tuple[str, str] | None:
         message = f"{answered}/{len(results)} servers answered"
         if not direct_allowed:
             message += " — WireGuard/OpenVPN skipped: the kill switch drops direct pings"
+        skip_reasons = sorted(
+            {r["reason"] for r in results.values() if r.get("skipped") and r.get("reason")}
+        )
+        if skip_reasons:
+            message += " — " + "; ".join(skip_reasons)
         return "Ping", message
 
     with delayping.queue_locked():
@@ -152,6 +157,7 @@ def ping_now(scope: dict | None = None) -> tuple[str, str] | None:
     refresh_bar()  # its rows show "…" while queued
     if fd is None:
         return None  # the running worker picks it up
+    reasons: set[str] = set()
     try:
         while True:
             with delayping.queue_locked():
@@ -160,7 +166,10 @@ def ping_now(scope: dict | None = None) -> tuple[str, str] | None:
                     break
                 current = queue[0]
             try:
-                _call_measure(current, delayping.QUEUED)
+                results, _ = _call_measure(current, delayping.QUEUED)
+                reasons.update(
+                    r["reason"] for r in results.values() if r.get("skipped") and r.get("reason")
+                )
             except Exception as e:  # noqa: BLE001 — one bad scope must not stall the queue
                 logutil.log(f"ping {current}: {e!r}")
             with delayping.queue_locked():
@@ -172,7 +181,7 @@ def ping_now(scope: dict | None = None) -> tuple[str, str] | None:
     # the next click — take it now
     if delayping.read_queue():
         return ping_now(delayping.read_queue()[0])
-    return None
+    return ("Ping", "; ".join(sorted(reasons))) if reasons else None
 
 
 def _ping_scope_from_args(argv: list[str]) -> dict | None:

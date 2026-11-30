@@ -8,6 +8,7 @@ from providers.common.types import VPNConnection
 from providers.happd.happ import (
     GUI_CONFIG,
     HAPPD_SOCK,
+    HAPPD_V2_SOCK,
     IFACE_PREFIX,
     KEEPER_STATE,
     PING_PROCESS_PREFIX,
@@ -45,6 +46,7 @@ from providers.happd.happ import (
 __all__ = [
     "GUI_CONFIG",
     "HAPPD_SOCK",
+    "HAPPD_V2_SOCK",
     "IFACE_PREFIX",
     "KEEPER_STATE",
     "PING_PROCESS_PREFIX",

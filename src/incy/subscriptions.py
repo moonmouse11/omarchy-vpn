@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import sqlite3
 import time
@@ -189,9 +190,23 @@ def _sub_cache_fresh(sub_id: str) -> bool:
         return False
 
 
+def _refresh_pid_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def _incy_refresh_in_progress() -> bool:
     try:
         state = json.loads(INCY_REFRESH.read_text())
+        if _refresh_pid_alive(state.get("pid")):
+            return True
         return time.time() - state.get("at", 0) < INCY_REFRESH_RETRY
     except OSError, json.JSONDecodeError, TypeError:
         return False
@@ -220,7 +235,7 @@ def request_subscription_update() -> None:
 def update_subscriptions(force: bool = False) -> dict[str, str]:
     """Refresh every INCY subscription cache (--update-incy-subs)."""
     INCY_REFRESH.parent.mkdir(parents=True, exist_ok=True)
-    fsutil.write_json_atomic(INCY_REFRESH, {"at": time.time()})
+    fsutil.write_json_atomic(INCY_REFRESH, {"at": time.time(), "pid": os.getpid()})
     failed: dict[str, str] = {}
     db = _incy_db()
     if not db.is_file():

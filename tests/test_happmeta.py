@@ -1,6 +1,7 @@
 import email.message
 import hashlib
 import json
+import os
 import socket
 import subprocess
 import time
@@ -432,6 +433,43 @@ def test_request_subscription_update_spawns_after_retry_window(tmp_path, monkeyp
     monkeypatch.setattr(happmeta.subprocess, "Popen", lambda cmd, **kw: spawned.append(cmd))
     happmeta.request_subscription_update()
     assert spawned and "--update-subs" in spawned[0]
+
+
+def test_request_subscription_update_blocks_while_worker_pid_alive(tmp_path, monkeypatch):
+    """Retry window alone is not enough: a slow worker outliving SUBS_REFRESH_RETRY
+    must still suppress a second --update-subs spawn while its PID is alive."""
+    _fake_providers(monkeypatch, tmp_path, {"1": {"name": "P", "url": "https://x/1"}})
+    monkeypatch.setattr(happmeta, "SUB_CACHE_DIR", tmp_path)
+    (tmp_path / "subs-refresh.json").write_text(
+        json.dumps(
+            {
+                "at": time.time() - happmeta.SUBS_REFRESH_RETRY - 1,
+                "pid": os.getpid(),
+                "failed": {},
+            }
+        )
+    )
+    spawned = []
+    monkeypatch.setattr(happmeta.subprocess, "Popen", lambda cmd, **kw: spawned.append(cmd))
+    happmeta.request_subscription_update()
+    assert not spawned
+
+
+def test_refresh_pid_alive_handles_lookup_and_permission(monkeypatch):
+    from happ import subscriptions as happ_subscriptions
+
+    def missing(pid, sig):
+        raise ProcessLookupError
+
+    def denied(pid, sig):
+        raise PermissionError
+
+    monkeypatch.setattr(happ_subscriptions.os, "kill", missing)
+    assert happ_subscriptions._refresh_pid_alive(1) is False
+    monkeypatch.setattr(happ_subscriptions.os, "kill", denied)
+    assert happ_subscriptions._refresh_pid_alive(1) is True
+    assert happ_subscriptions._refresh_pid_alive(0) is False
+    assert happ_subscriptions._refresh_pid_alive("1") is False
 
 
 def test_update_subscriptions_stamps_marker_even_on_failure(tmp_path, monkeypatch):

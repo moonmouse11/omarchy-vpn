@@ -219,6 +219,63 @@ def test_request_subscription_update_spawns_background_job(monkeypatch, tmp_path
     assert spawns == ["--update-incy-subs"]
 
 
+def test_request_subscription_update_blocks_while_worker_pid_alive(monkeypatch, tmp_path):
+    import os
+    import time
+
+    from incy import subscriptions as incy_subs
+
+    db = tmp_path / "incy.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE subscriptions (
+            id TEXT PRIMARY KEY, name TEXT, isEnabled INTEGER DEFAULT 1, url TEXT
+        );
+        INSERT INTO subscriptions VALUES ('sub1', 'P', 1, 'https://example/sub');
+        """
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(incy_mod, "INCY_DB", db)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setattr("happ.constants.SUB_CACHE_DIR", cache)
+    refresh = cache / "incy-subs-refresh.json"
+    monkeypatch.setattr(incy_subs, "INCY_REFRESH", refresh)
+    refresh.write_text(
+        json.dumps(
+            {
+                "at": time.time() - incy_subs.INCY_REFRESH_RETRY - 1,
+                "pid": os.getpid(),
+            }
+        )
+    )
+    spawns = []
+    monkeypatch.setattr(incy_subs, "spawn_manager", spawns.append)
+    incy_subs.request_subscription_update()
+    assert spawns == []
+
+
+def test_refresh_pid_alive_handles_lookup_and_permission(monkeypatch):
+    import os
+
+    from incy import subscriptions as incy_subs
+
+    def missing(pid, sig):
+        raise ProcessLookupError
+
+    def denied(pid, sig):
+        raise PermissionError
+
+    monkeypatch.setattr(os, "kill", missing)
+    assert incy_subs._refresh_pid_alive(1) is False
+    monkeypatch.setattr(os, "kill", denied)
+    assert incy_subs._refresh_pid_alive(1) is True
+    assert incy_subs._refresh_pid_alive(0) is False
+    assert incy_subs._refresh_pid_alive("1") is False
+
+
 def test_db_server_raw_config_bad_json(tmp_path, monkeypatch):
     from incy import subscriptions as incy_subs
 

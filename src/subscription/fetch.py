@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import threading
 import time
 import urllib
 from pathlib import Path
@@ -17,6 +18,8 @@ from happ.subscriptions import is_stub_server
 from subscription.cache import normalize_record
 
 MAX_SUBSCRIPTION_BYTES = 16 * 1024 * 1024
+SUBSCRIPTION_TIMEOUT = 15.0
+TIMED_OUT = "timed out"
 
 
 def _open_https(request, timeout: float):
@@ -34,6 +37,40 @@ def _open_https(request, timeout: float):
     return urllib.request.build_opener(HTTPSOnlyRedirectHandler()).open(request, timeout=timeout)
 
 
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(TIMED_OUT)
+    return remaining
+
+
+def _read_response(resp, max_bytes: int, deadline: float) -> bytes:
+    """Read up to max_bytes+1 under a monotonic total deadline; close on timeout.
+
+    urllib's socket timeout is idle-per-recv, so a slow drip never trips it.
+    A bounded join plus resp.close() cancels the blocked read.
+    """
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["data"] = resp.read(max_bytes + 1)
+        except Exception as exc:  # noqa: BLE001 — re-raised on the caller thread
+            box["error"] = exc
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(timeout=_remaining(deadline))
+    if worker.is_alive():
+        with contextlib.suppress(Exception):
+            resp.close()
+        worker.join(timeout=1.0)
+        raise TimeoutError(TIMED_OUT)
+    if "error" in box:
+        raise box["error"]
+    return cast(bytes, box.get("data", b""))
+
+
 def download_subscription(
     url: str, headers: dict[str, str], *, open_https=None
 ) -> tuple[object, dict | None]:
@@ -42,12 +79,14 @@ def download_subscription(
         raise ValueError("HTTPS required")
     req = urllib.request.Request(url, headers=headers)  # noqa: S310 — HTTPS checked above
     opener = open_https or _open_https
-    timeout = 15
     attempts = 2
     for attempt in range(attempts):
+        # Fresh monotonic budget per attempt — TimeoutError is an OSError and
+        # is retried once (flaky panels), but a slow drip cannot outlive one budget.
+        deadline = time.monotonic() + SUBSCRIPTION_TIMEOUT
         try:
-            with opener(req, timeout) as resp:
-                payload = resp.read(MAX_SUBSCRIPTION_BYTES + 1)
+            with opener(req, SUBSCRIPTION_TIMEOUT) as resp:
+                payload = _read_response(resp, MAX_SUBSCRIPTION_BYTES, deadline)
                 if len(payload) > MAX_SUBSCRIPTION_BYTES:
                     raise ValueError("subscription exceeds 16 MiB size limit")
                 data = json.loads(payload.decode())
@@ -92,7 +131,7 @@ def _fetch_error_reason(e: Exception) -> str:
     if isinstance(reason, Exception):
         e = reason
     if isinstance(e, TimeoutError):
-        return "timed out"
+        return TIMED_OUT
     if isinstance(e, ValueError):
         return "HTTPS required" if str(e) == "HTTPS required" else "not a subscription answer"
     return str(e) or type(e).__name__

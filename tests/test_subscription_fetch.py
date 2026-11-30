@@ -296,8 +296,26 @@ def test_slow_drip_response_times_out_within_total_deadline(monkeypatch):
 
     # Two attempts × 0.2s budget, plus close/join; must not approach a hang.
     assert elapsed < 1.0
-    assert opened and all(resp.closed for resp in opened)
+    assert opened
+    assert all(resp.closed for resp in opened)
     assert len(opened) == 2
+
+
+def test_remaining_raises_when_deadline_already_passed():
+    with pytest.raises(TimeoutError, match=r"^timed out$"):
+        fetch._remaining(time.monotonic() - 0.01)
+
+
+def test_read_response_rethrows_worker_error():
+    class Broken:
+        def read(self, size=-1):
+            raise OSError("read failed")
+
+        def close(self):
+            pass
+
+    with pytest.raises(OSError, match=r"read failed"):
+        fetch._read_response(Broken(), 16, time.monotonic() + 1.0)
 
 
 def test_slow_drip_preserves_cache_and_reports_timed_out(tmp_path, monkeypatch):
@@ -314,5 +332,5 @@ def test_slow_drip_preserves_cache_and_reports_timed_out(tmp_path, monkeypatch):
     servers, error = fetch.fetch_subscription_to_cache(path, URL, {}, force=True)
     assert time.monotonic() - started < 1.0
     assert servers == [VALID]
-    assert error == "timed out"
+    assert error == fetch.TIMED_OUT
     assert path.read_bytes() == old_bytes

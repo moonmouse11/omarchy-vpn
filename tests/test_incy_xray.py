@@ -257,6 +257,25 @@ def test_request_subscription_update_blocks_while_worker_pid_alive(monkeypatch, 
     assert spawns == []
 
 
+def test_refresh_pid_alive_handles_lookup_and_permission(monkeypatch):
+    import os
+
+    from incy import subscriptions as incy_subs
+
+    def missing(pid, sig):
+        raise ProcessLookupError
+
+    def denied(pid, sig):
+        raise PermissionError
+
+    monkeypatch.setattr(os, "kill", missing)
+    assert incy_subs._refresh_pid_alive(1) is False
+    monkeypatch.setattr(os, "kill", denied)
+    assert incy_subs._refresh_pid_alive(1) is True
+    assert incy_subs._refresh_pid_alive(0) is False
+    assert incy_subs._refresh_pid_alive("1") is False
+
+
 def test_db_server_raw_config_bad_json(tmp_path, monkeypatch):
     from incy import subscriptions as incy_subs
 

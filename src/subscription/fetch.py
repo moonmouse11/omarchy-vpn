@@ -19,6 +19,7 @@ from subscription.cache import normalize_record
 
 MAX_SUBSCRIPTION_BYTES = 16 * 1024 * 1024
 SUBSCRIPTION_TIMEOUT = 15.0
+TIMED_OUT = "timed out"
 
 
 def _open_https(request, timeout: float):
@@ -39,7 +40,7 @@ def _open_https(request, timeout: float):
 def _remaining(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise TimeoutError("timed out")
+        raise TimeoutError(TIMED_OUT)
     return remaining
 
 
@@ -64,7 +65,7 @@ def _read_response(resp, max_bytes: int, deadline: float) -> bytes:
         with contextlib.suppress(Exception):
             resp.close()
         worker.join(timeout=1.0)
-        raise TimeoutError("timed out")
+        raise TimeoutError(TIMED_OUT)
     if "error" in box:
         raise box["error"]
     return cast(bytes, box.get("data", b""))
@@ -130,7 +131,7 @@ def _fetch_error_reason(e: Exception) -> str:
     if isinstance(reason, Exception):
         e = reason
     if isinstance(e, TimeoutError):
-        return "timed out"
+        return TIMED_OUT
     if isinstance(e, ValueError):
         return "HTTPS required" if str(e) == "HTTPS required" else "not a subscription answer"
     return str(e) or type(e).__name__

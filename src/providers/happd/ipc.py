@@ -106,9 +106,10 @@ def open_session(
         if protocol == "v2":
             greeting = read_frame(sock, deadline)
             version = greeting.get("daemon-version")
-            if greeting.get("event") != "connected" or version != "4.8.6":
+            # Accept any non-empty advertised version; echo it below. Sending a
+            # different client version can restart happd — never invent one.
+            if greeting.get("event") != "connected" or not isinstance(version, str) or not version:
                 raise OSError("unsupported Happ v2 greeting")
-            # Match the daemon version: a newer client version can restart happd.
             sock.daemon_version = version
             sock.settimeout(max(0.001, deadline - time.monotonic()))
             request_id = "client-hello"

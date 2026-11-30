@@ -245,8 +245,17 @@ def test_real_unix_handshake(tmp_path, observer, push_token):
     assert "executable" not in got[0]
 
 
-@pytest.mark.parametrize("version", ["4.8.7", "9.0.0", "invalid", "4.8.6"])
-def test_v2_rejection_closes_without_legacy_fallback(tmp_path, version):
+@pytest.mark.parametrize(
+    "greeting",
+    [
+        {"event": "connected"},  # missing daemon-version
+        {"event": "connected", "daemon-version": ""},
+        {"event": "connected", "daemon-version": 4},
+        {"event": "ready", "daemon-version": "4.8.11"},
+        {"daemon-version": "4.8.11"},
+    ],
+)
+def test_v2_malformed_greeting_closes_without_legacy_fallback(tmp_path, greeting):
     old, new = tmp_path / "old", tmp_path / "new"
     errors = []
     with socket.socket(socket.AF_UNIX) as legacy, socket.socket(socket.AF_UNIX) as server:
@@ -261,22 +270,83 @@ def test_v2_rejection_closes_without_legacy_fallback(tmp_path, version):
             try:
                 with server.accept()[0] as client:
                     client.settimeout(1)
-                    client.sendall(wire({"event": "connected", "daemon-version": version}))
-                    if version == "4.8.6":
-                        hello = ipc.read_frame(client, time.monotonic() + 1)
-                        client.sendall(
-                            wire({"status": "refused", "request-id": hello.get("request-id")})
-                        )
-                    else:
-                        # An unsupported greeting must be refused before client-hello.
-                        if client.recv(1) != b"":
-                            errors.append(AssertionError("expected closed socket"))
+                    client.sendall(wire(greeting))
+                    # Malformed greeting must be refused before client-hello.
+                    if client.recv(1) != b"":
+                        errors.append(AssertionError("expected closed socket"))
             except OSError as error:
                 errors.append(error)
 
         worker = threading.Thread(target=peer, daemon=True)
         worker.start()
-        with pytest.raises(OSError, match=r"unsupported|refused"):
+        with pytest.raises(OSError, match=r"unsupported"):
+            ipc.open_session(old, new, timeout=0.3)
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert not errors
+        with pytest.raises(TimeoutError):
+            legacy.accept()
+
+
+@pytest.mark.parametrize("version", ["4.8.11", "9.0.0"])
+def test_v2_echoes_any_nonempty_daemon_version(tmp_path, version):
+    old, new = tmp_path / "old", tmp_path / "new"
+    got = []
+    errors = []
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(new))
+        server.listen()
+        server.settimeout(2)
+
+        def peer():
+            try:
+                with server.accept()[0] as client:
+                    client.sendall(wire({"event": "connected", "daemon-version": version}))
+                    got.append(ipc.read_frame(client, time.monotonic() + 1))
+                    client.sendall(
+                        wire({"status": "success", "request-id": got[-1].get("request-id")})
+                    )
+            except (OSError, ValueError) as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=peer, daemon=True)
+        worker.start()
+        with ipc.open_session(old, new) as session:
+            assert session.protocol == "v2"
+            assert session.daemon_version == version
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert not errors
+    assert got[0]["action"] == "client-hello"
+    assert got[0]["version"] == version
+
+
+def test_v2_refused_hello_closes_without_legacy_fallback(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    errors = []
+    with socket.socket(socket.AF_UNIX) as legacy, socket.socket(socket.AF_UNIX) as server:
+        legacy.bind(str(old))
+        legacy.listen()
+        legacy.settimeout(0.05)
+        server.bind(str(new))
+        server.listen()
+        server.settimeout(1)
+
+        def peer():
+            try:
+                with server.accept()[0] as client:
+                    client.settimeout(1)
+                    client.sendall(wire({"event": "connected", "daemon-version": "4.8.11"}))
+                    hello = ipc.read_frame(client, time.monotonic() + 1)
+                    client.sendall(
+                        wire({"status": "refused", "request-id": hello.get("request-id")})
+                    )
+            except OSError as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=peer, daemon=True)
+        worker.start()
+        with pytest.raises(OSError, match=r"refused"):
             ipc.open_session(old, new, timeout=0.3)
         worker.join(timeout=2)
         assert not worker.is_alive()

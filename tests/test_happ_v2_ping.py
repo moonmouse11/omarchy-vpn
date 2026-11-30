@@ -25,7 +25,7 @@ def test_skip_reason_is_reported_for_all_and_scoped_ping(tmp_path, monkeypatch, 
     monkeypatch.setattr(delayping, "PROGRESS", tmp_path / "progress")
     monkeypatch.setattr(ping, "_ping_lock", lambda: tmp_path / "lock")
     monkeypatch.setattr(ping, "refresh_bar", lambda: None)
-    reason = "Happ 4.8.6 IPC does not support independent Xray ping processes"
+    reason = "Happ IPC v2 does not support independent Xray ping processes"
     monkeypatch.setattr(
         vpn_manager,
         "_measure",

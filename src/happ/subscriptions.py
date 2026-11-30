@@ -5,6 +5,7 @@ import functools
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import time
 from datetime import datetime
@@ -402,11 +403,25 @@ def _subs_refresh_path() -> Path:
     return _happmeta().SUB_CACHE_DIR / "subs-refresh.json"
 
 
+def _refresh_pid_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def _subs_refresh_in_progress() -> bool:
-    """True while a refresh attempt started recently — running or just failed.
+    """True while a refresh worker is alive or the retry window has not elapsed.
     Keeps the 3 s status tick from piling up --update-subs workers."""
     try:
         state = json.loads(_subs_refresh_path().read_text())
+        if _refresh_pid_alive(state.get("pid")):
+            return True
         return time.time() - state.get("at", 0) < _happmeta().SUBS_REFRESH_RETRY
     except OSError, json.JSONDecodeError, AttributeError, TypeError:
         return False
@@ -414,7 +429,10 @@ def _subs_refresh_in_progress() -> bool:
 
 def _stamp_subs_refresh(failed: dict[str, str] | None = None) -> None:
     with contextlib.suppress(OSError):
-        fsutil.write_json_atomic(_subs_refresh_path(), {"at": time.time(), "failed": failed or {}})
+        fsutil.write_json_atomic(
+            _subs_refresh_path(),
+            {"at": time.time(), "pid": os.getpid(), "failed": failed or {}},
+        )
 
 
 def last_subs_failures() -> dict[str, str]:

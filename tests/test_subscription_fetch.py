@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import math
+import time
 from typing import ClassVar
 
 import pytest
@@ -236,3 +237,82 @@ def test_https_redirect_handler_allows_https(monkeypatch):
 
 def test_production_limit_is_generous_but_finite():
     assert fetch.MAX_SUBSCRIPTION_BYTES == 16 * 1024 * 1024
+
+
+class SlowDrip:
+    """One byte every pause — stays under a per-recv socket timeout forever."""
+
+    headers: ClassVar[dict[str, str]] = {}
+
+    def __init__(self, body: bytes, pause: float):
+        self._body = body
+        self._pause = pause
+        self._i = 0
+        self.closed = False
+
+    def read(self, size=-1):
+        # urllib read(n) waits for n bytes; drip one byte at a time so a socket
+        # idle timeout never fires while wall-clock time still runs away.
+        out = bytearray()
+        want = len(self._body) if size is None or size < 0 else size
+        while len(out) < want:
+            if self.closed:
+                return bytes(out)
+            time.sleep(self._pause)
+            if self._i < len(self._body):
+                out.append(self._body[self._i])
+                self._i += 1
+            else:
+                out.append(ord(b" "))
+        return bytes(out)
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def test_slow_drip_response_times_out_within_total_deadline(monkeypatch):
+    """Socket idle timeouts are not a whole-response deadline: a server can
+    drip one byte forever. The fetch must exit within the monotonic budget
+    and close the response so the worker cannot hang the refresh."""
+    body = json.dumps([VALID]).encode()
+    opened = []
+
+    def open_https(req, timeout):
+        resp = SlowDrip(body, pause=0.05)
+        opened.append(resp)
+        return resp
+
+    monkeypatch.setattr(fetch, "SUBSCRIPTION_TIMEOUT", 0.2)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        fetch.download_subscription(URL, {}, open_https=open_https)
+    elapsed = time.monotonic() - started
+
+    # Two attempts × 0.2s budget, plus close/join; must not approach a hang.
+    assert elapsed < 1.0
+    assert opened and all(resp.closed for resp in opened)
+    assert len(opened) == 2
+
+
+def test_slow_drip_preserves_cache_and_reports_timed_out(tmp_path, monkeypatch):
+    path = tmp_path / "sub.json"
+    fsutil.write_json_atomic(path, {"url": URL, "at": 0, "servers": [VALID]})
+    old_bytes = path.read_bytes()
+    monkeypatch.setattr(fetch, "SUBSCRIPTION_TIMEOUT", 0.2)
+    monkeypatch.setattr(
+        fetch,
+        "_open_https",
+        lambda *a, **kw: SlowDrip(json.dumps([VALID]).encode(), pause=0.05),
+    )
+    started = time.monotonic()
+    servers, error = fetch.fetch_subscription_to_cache(path, URL, {}, force=True)
+    assert time.monotonic() - started < 1.0
+    assert servers == [VALID]
+    assert error == "timed out"
+    assert path.read_bytes() == old_bytes

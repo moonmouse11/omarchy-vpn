@@ -269,8 +269,9 @@ def test_v2_rejection_closes_without_legacy_fallback(tmp_path, version):
                         )
                     else:
                         # An unsupported greeting must be refused before client-hello.
-                        assert client.recv(1) == b""
-            except (OSError, AssertionError) as error:
+                        if client.recv(1) != b"":
+                            errors.append(AssertionError("expected closed socket"))
+            except OSError as error:
                 errors.append(error)
 
         worker = threading.Thread(target=peer, daemon=True)
@@ -318,10 +319,11 @@ def test_handshake_requires_correlated_reply_with_original_deadline(tmp_path, re
                                 wire({"event": "push-token", "token": "synthetic-token"})
                             )
                             stop.wait(0.005)
-                    assert client.recv(1) == b""
+                    if client.recv(1) != b"":
+                        errors.append(AssertionError("expected closed socket"))
             except BrokenPipeError, ConnectionResetError:
                 pass
-            except (OSError, AssertionError) as error:
+            except OSError as error:
                 errors.append(error)
 
         worker = threading.Thread(target=peer, daemon=True)

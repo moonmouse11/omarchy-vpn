@@ -11,8 +11,8 @@ from typing import Literal
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 Protocol = Literal["legacy", "v2"]
-LEGACY_SOCKET = Path("/tmp/happd.sock")  # noqa: S108 — fixed upstream endpoint, validated
-V2_SOCKET = Path("/tmp/happd-v2.sock")  # noqa: S108 — fixed upstream endpoint, validated
+LEGACY_SOCKET = Path("/tmp/happd.sock")  # noqa: S108  # NOSONAR — fixed upstream endpoint, validated
+V2_SOCKET = Path("/tmp/happd-v2.sock")  # noqa: S108  # NOSONAR — fixed upstream endpoint, validated
 
 
 class JSONFrameError(OSError):

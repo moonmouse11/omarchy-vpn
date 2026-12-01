@@ -66,3 +66,16 @@ def test_rejects_missing_identity(evidence, field):
     del evidence[field]
     with pytest.raises(ValueError):
         verifier()(evidence)
+
+
+@pytest.mark.parametrize("version", ["", "4.8.7", "9.0.0", 4, None])
+def test_rejects_unknown_daemon_version(evidence, version):
+    evidence["daemon_version"] = version
+    check = verifier()
+    with pytest.raises(ValueError, match="daemon version"):
+        check(evidence)
+
+
+def test_accepts_known_newer_daemon_version(evidence):
+    evidence["daemon_version"] = "4.8.11"
+    verifier()(evidence)

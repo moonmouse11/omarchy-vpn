@@ -31,8 +31,14 @@ CORE = Path("/opt/happ/bin/core/xray")
 CONFIG = {"inbounds": [], "outbounds": [{"protocol": "blackhole", "tag": "block"}]}
 
 
+# Versions whose v2 greeting/hello contract this probe has actually exercised.
+# Production open_session accepts any non-empty daemon-version; this gate does not.
+KNOWN_DAEMON_VERSIONS = frozenset({"4.8.6", "4.8.11"})
+
+
 def verify(evidence: dict) -> None:
-    if evidence.get("daemon_version") != "4.8.6":
+    version = evidence.get("daemon_version")
+    if version not in KNOWN_DAEMON_VERSIONS:
         raise ValueError("wrong daemon version")
     for field in ("daemon_sha256", "core_sha256"):
         if not isinstance(evidence.get(field), str) or not re.fullmatch(
@@ -54,7 +60,11 @@ class Client:
         self.greeting = self.read()
         self.events = []
         self.sequence = 0
-        self.request({"action": "client-hello", "version": "4.8.6", "observer": observer})
+        version = self.greeting.get("daemon-version")
+        if not isinstance(version, str) or not version:
+            raise OSError("unsupported Happ v2 greeting")
+        # Echo the advertised version — a mismatched client-hello can restart happd.
+        self.request({"action": "client-hello", "version": version, "observer": observer})
 
     def read(self):
         def exact(size):

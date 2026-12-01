@@ -288,7 +288,7 @@ def _happ_ping_unavailable() -> str | None:
         ipc.select_endpoint(happ.HAPPD_SOCK, happ.HAPPD_V2_SOCK)
     except OSError:
         return "Happ v2 socket cannot be validated; independent Xray ping unavailable"
-    return "Happ 4.8.6 IPC does not support independent Xray ping processes"
+    return "Happ IPC v2 does not support independent Xray ping processes"
 
 
 def probe(process_id: str, runtime_cfg: dict, url: str, uplink: str | None) -> float | None:
@@ -300,7 +300,7 @@ def probe(process_id: str, runtime_cfg: dict, url: str, uplink: str | None) -> f
     sock = happ._open_session()
     if getattr(sock, "protocol", "legacy") == "v2":
         sock.close()
-        raise OSError("Happ 4.8.6 IPC does not support independent Xray ping processes")
+        raise OSError("Happ IPC v2 does not support independent Xray ping processes")
     try:
         if not _start(sock, process_id, probe_config(runtime_cfg, port, uplink)):
             return None

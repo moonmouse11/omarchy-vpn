@@ -171,11 +171,13 @@ device, so no extra device slot is used.
 
 ### Happ daemon compatibility
 
-Legacy Happ IPC remains supported. Happ **4.8.6** uses IPC v2 and its bundled **Xray 26.10.31**;
-Happ and imported VLESS/Shadowsocks keys share its single managed `xray-core` slot. Disconnect
-uses the validated plugin keeper's own session, never a generic stop of somebody else's slot.
-A connection owned by the Happ app must be disconnected there first. Missing/stale ownership,
-untrusted sockets and unverified newer v2 daemon versions are refused rather than downgraded.
+Legacy Happ IPC remains supported. Happ **4.8.6+** uses IPC v2 (bundled **Xray** from that
+install); Happ and imported VLESS/Shadowsocks keys share its single managed `xray-core` slot.
+Disconnect uses the validated plugin keeper's own session, never a generic stop of somebody
+else's slot. A connection owned by the Happ app must be disconnected there first. Missing/stale
+ownership and untrusted sockets are refused. A v2 greeting must be `connected` with a non-empty
+`daemon-version`; that version is echoed in `client-hello` (a mismatched client version can
+restart happd).
 Use one controller at a time: happd has no atomic slot reservation. The plugin checks the slot
 again after geo staging, but its switch lock cannot serialize simultaneous starts from the GUI.
 

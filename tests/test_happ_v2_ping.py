@@ -45,6 +45,24 @@ def test_v2_probe_never_opens_or_mutates_session(tmp_path, monkeypatch):
             delayping.probe("xray-ping-0", {}, "https://example.invalid", None)
 
 
+def test_v2_probe_closes_session_if_precheck_missed(monkeypatch):
+    """Defense in depth: if the socket check races, still refuse after open."""
+    closed = []
+
+    class Session:
+        protocol = "v2"
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(delayping, "_happ_ping_unavailable", lambda: None)
+    monkeypatch.setattr(delayping, "_free_port", lambda: 41234)
+    monkeypatch.setattr(happ, "_open_session", Session)
+    with pytest.raises(OSError, match=r"^Happ IPC v2 does not support independent Xray ping"):
+        delayping.probe("xray-ping-0", {}, "https://example.invalid", None)
+    assert closed == [True]
+
+
 def test_v2_sweep_skips_happ_but_still_measures_incy(tmp_path, monkeypatch):
     monkeypatch.setattr(happmeta, "PING_CACHE", tmp_path / "pings")
     monkeypatch.setattr(delayping, "PROGRESS", tmp_path / "progress")

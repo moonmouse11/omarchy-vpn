@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from qml_button_probe import BUTTON_CASES, cases
 
 ROOT = Path(__file__).resolve().parent.parent
 GUEST_SCRIPT = (ROOT / "tests" / "qml_vm_guest.sh").read_text()
@@ -86,6 +87,20 @@ def observations(tmp_path):
         "windowContentY": 1600.0,
         "windowTopKey": "server\nwindscribe\nVM Region - City 050 - Server 050",
         "windowTopOffset": 0.0,
+        "panelScrollbar": {
+            "scrollable": True,
+            "headerRight": 300,
+            "rowRight": 300,
+            "scrollbarLeft": 312,
+            "viewWidth": 320,
+        },
+        "windowScrollbar": {
+            "scrollable": True,
+            "headerRight": 600,
+            "rowRight": 600,
+            "scrollbarLeft": 612,
+            "viewWidth": 620,
+        },
     }
     for name in ("both-scrolled-before-refresh", "both-scrolled-after-refresh"):
         (tmp_path / f"{name}.json").write_text(json.dumps(both_scrolled))
@@ -180,7 +195,50 @@ def observations(tmp_path):
             }
         )
     )
+    records = [
+        {
+            "surface": surface,
+            "layout": layout,
+            "name": name,
+            "edge": edge,
+            "fits": True,
+            "scrollable": True,
+            "commands": BUTTON_CASES[name],
+        }
+        for surface, layout in (
+            ("panel", "tree"),
+            ("window", "tree"),
+            ("window", "tabs"),
+            ("window", "sidebar"),
+        )
+        for name in cases(surface, layout)
+        for edge in ("center", "right")
+    ]
+    (tmp_path / "button-clicks.json").write_text(json.dumps(records))
     return tmp_path
+
+
+@pytest.mark.parametrize(
+    "damage", ["covered", "wrong-action", "row-click", "missing", "duplicate", "no-scrollbar"]
+)
+def test_runtime_verifier_rejects_unproven_scrollbar_button_clicks(observations, damage):
+    path = observations / "button-clicks.json"
+    records = json.loads(path.read_text())
+    if damage == "covered":
+        records[0]["fits"] = False
+    elif damage == "wrong-action":
+        records[0]["commands"] = []
+    elif damage == "row-click":
+        records[0]["commands"] = [["row", "provider"]]
+    elif damage == "missing":
+        records.pop()
+    elif damage == "duplicate":
+        records.append(records[0])
+    elif damage == "no-scrollbar":
+        records[0]["scrollable"] = False
+    path.write_text(json.dumps(records))
+    with pytest.raises(ValueError, match="scrollbar button"):
+        _verifier()(observations)
 
 
 def test_guest_captures_expanded_folded_and_scrolled_geometry():
@@ -198,6 +256,18 @@ def test_guest_captures_expanded_folded_and_scrolled_geometry():
         "restore-race",
     ):
         assert f"snapshot {snapshot}" in GUEST_SCRIPT
+
+
+@pytest.mark.parametrize("surface", ["panel", "window"])
+@pytest.mark.parametrize("edge", ["headerRight", "rowRight"])
+def test_runtime_verifier_rejects_controls_under_scrollbar(observations, surface, edge):
+    path = observations / "both-scrolled-after-refresh.json"
+    data = json.loads(path.read_text())
+    geometry = data[f"{surface}Scrollbar"]
+    geometry[edge] = geometry["viewWidth"]
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="scrollbar"):
+        _verifier()(observations)
 
 
 def test_runtime_verifier_accepts_full_filter_on_both_surfaces(observations):

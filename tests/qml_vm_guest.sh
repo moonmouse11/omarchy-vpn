@@ -175,6 +175,8 @@ probe = '''
         barButtonWidth: button.width,
         panelCardX: panel.cardOrigin.x,
         panelContentWidth: panel.contentWidth,
+        panelScrollbar: panelList.auditScrollbarLayout(),
+        windowScrollbar: appWindow.locations.auditScrollbarLayout(),
         commands: auditCommands
       })
     }
@@ -314,6 +316,19 @@ assert sl.count(delegate_anchor) == 1
 sl = sl.replace(
     list_anchor,
     list_anchor
+    + '''
+  function auditScrollbarLayout() {
+    var bar = list.ScrollBar.vertical
+    var right = 0
+    for (var i = 0; i < list.count; i++) {
+      var row = list.itemAtIndex(i)
+      if (row) right = Math.max(right, row.x + row.width)
+    }
+    return { scrollable: list.contentHeight > list.height,
+      headerRight: head.x + head.width, rowRight: right,
+      scrollbarLeft: bar.mapToItem(list, 0, 0).x, viewWidth: list.width }
+  }
+'''
     + '\n  property bool auditCountDelegates: false'
     + '\n  property int auditDelegateCreates: 0'
     + '\n  function auditDelegateCreated() {'
@@ -352,6 +367,7 @@ app_window.write_text(aw.replace(
     + '\n  readonly property alias auditUrlInput: checkCard.auditUrlInput',
 ))
 PY
+python3 "$REPO/tests/qml_button_probe.py" instrument "$plugin"
 python3 - <<'PY'
 import json
 from pathlib import Path
@@ -560,6 +576,33 @@ evidence = {
     "paste_key_masked": key.get("keyLength", 0) >= 16 and key.get("keyMasked") is True and key.get("keyFocused") is True,
 }
 (out / "paste-evidence.json").write_text(json.dumps(evidence))
+PY
+: > "$OUT/button-clicks.jsonl"
+for scenario in 'panel tree' 'window tree' 'window tabs' 'window sidebar'; do
+    read -r surface layout <<< "$scenario"
+    omarchy-shell omarchy-vpn auditPrepareButtons "$surface" "$layout"
+    sleep 1
+    while IFS= read -r name; do
+        omarchy-shell omarchy-vpn auditLocateButton "$name"
+        sleep 0.1
+        for edge in center right; do
+            record=$(omarchy-shell omarchy-vpn auditClickButton "$name" "$edge")
+            python3 - "$surface" "$layout" "$record" >> "$OUT/button-clicks.jsonl" <<'PY'
+import json, sys
+record = json.loads(sys.argv[3])
+record.update(surface=sys.argv[1], layout=sys.argv[2])
+print(json.dumps(record))
+PY
+        done
+    done < <(python3 "$REPO/tests/qml_button_probe.py" cases "$surface" "$layout")
+done
+python3 - "$OUT" <<'PY'
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[1])
+(out / "button-clicks.json").write_text(json.dumps([
+    json.loads(line) for line in (out / "button-clicks.jsonl").read_text().splitlines()
+]))
 PY
 omarchy-shell omarchy-vpn close
 wtype -k Escape

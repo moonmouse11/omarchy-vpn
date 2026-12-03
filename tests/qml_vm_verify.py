@@ -6,6 +6,8 @@ import signal
 import sys
 from pathlib import Path
 
+from qml_button_probe import verify_clicks
+
 RUNTIME_ERRORS = re.compile(
     r"Plugin widget omarchy-vpn failed|Invalid alias reference|"
     r"Type (?:AppWindow|ServerList) unavailable|ReferenceError|TypeError|binding loop",
@@ -115,6 +117,16 @@ def _verify_viewport_stability(output: Path) -> None:
                 f"dual-surface refresh moved {surface}: before={both_before}, after={both_after}"
             )
 
+    for surface in ("panel", "window"):
+        geometry = both_after.get(f"{surface}Scrollbar", {})
+        if (
+            geometry.get("scrollable") is not True
+            or not 0 < geometry.get("headerRight", 0) < geometry.get("scrollbarLeft", 0)
+            or not 0 < geometry.get("rowRight", 0) < geometry.get("scrollbarLeft", 0)
+            or not geometry.get("scrollbarLeft", 0) < geometry.get("viewWidth", 0)
+        ):
+            raise ValueError(f"{surface} controls overlap the scrollbar: {geometry}")
+
     label_short = read("bar-label-short")
     label_long = read("bar-label-long")
     if (
@@ -198,6 +210,7 @@ def verify(output: Path) -> None:
     _verify_force_confirmation(output)
     _verify_viewport_stability(output)
     _verify_bounded_paste(output)
+    verify_clicks(output / "button-clicks.json")
     if (output / "actions.log").read_text().strip():
         raise ValueError("filter typing invoked a vendor action")
     if RUNTIME_ERRORS.search((output / "shell-journal.txt").read_text()):

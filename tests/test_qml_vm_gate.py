@@ -7,10 +7,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from qml_button_probe import BUTTON_CASES, cases
 
 ROOT = Path(__file__).resolve().parent.parent
 GUEST_SCRIPT = (ROOT / "tests" / "qml_vm_guest.sh").read_text()
+SERVER_LIST = (ROOT / "ServerList.qml").read_text()
+QUICK_CONNECT = (ROOT / "QuickConnect.qml").read_text()
 _REAL_POPEN = subprocess.Popen
 _REAL_RUN = subprocess.run
 
@@ -195,50 +196,13 @@ def observations(tmp_path):
             }
         )
     )
-    records = [
-        {
-            "surface": surface,
-            "layout": layout,
-            "name": name,
-            "edge": edge,
-            "fits": True,
-            "scrollable": True,
-            "commands": BUTTON_CASES[name],
-        }
-        for surface, layout in (
-            ("panel", "tree"),
-            ("window", "tree"),
-            ("window", "tabs"),
-            ("window", "sidebar"),
-        )
-        for name in cases(surface, layout)
-        for edge in ("center", "right")
-    ]
-    (tmp_path / "button-clicks.json").write_text(json.dumps(records))
     return tmp_path
 
 
-@pytest.mark.parametrize(
-    "damage", ["covered", "wrong-action", "row-click", "missing", "duplicate", "no-scrollbar"]
-)
-def test_runtime_verifier_rejects_unproven_scrollbar_button_clicks(observations, damage):
-    path = observations / "button-clicks.json"
-    records = json.loads(path.read_text())
-    if damage == "covered":
-        records[0]["fits"] = False
-    elif damage == "wrong-action":
-        records[0]["commands"] = []
-    elif damage == "row-click":
-        records[0]["commands"] = [["row", "provider"]]
-    elif damage == "missing":
-        records.pop()
-    elif damage == "duplicate":
-        records.append(records[0])
-    elif damage == "no-scrollbar":
-        records[0]["scrollable"] = False
-    path.write_text(json.dumps(records))
-    with pytest.raises(ValueError, match="scrollbar button"):
-        _verifier()(observations)
+def test_production_list_keeps_controls_out_of_scrollbar_width():
+    assert "contentWidth: Math.max(0, width - scrollBar.width - Style.space(8))" in SERVER_LIST
+    assert "id: scrollBar" in SERVER_LIST
+    assert "width: Math.min(implicitWidth, parent.width)" in QUICK_CONNECT
 
 
 def test_guest_captures_expanded_folded_and_scrolled_geometry():

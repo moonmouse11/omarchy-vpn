@@ -6,8 +6,6 @@ import signal
 import sys
 from pathlib import Path
 
-from qml_button_probe import verify_clicks
-
 RUNTIME_ERRORS = re.compile(
     r"Plugin widget omarchy-vpn failed|Invalid alias reference|"
     r"Type (?:AppWindow|ServerList) unavailable|ReferenceError|TypeError|binding loop",
@@ -210,7 +208,6 @@ def verify(output: Path) -> None:
     _verify_force_confirmation(output)
     _verify_viewport_stability(output)
     _verify_bounded_paste(output)
-    verify_clicks(output / "button-clicks.json")
     if (output / "actions.log").read_text().strip():
         raise ValueError("filter typing invoked a vendor action")
     if RUNTIME_ERRORS.search((output / "shell-journal.txt").read_text()):

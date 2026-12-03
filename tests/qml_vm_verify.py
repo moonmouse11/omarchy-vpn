@@ -115,6 +115,16 @@ def _verify_viewport_stability(output: Path) -> None:
                 f"dual-surface refresh moved {surface}: before={both_before}, after={both_after}"
             )
 
+    for surface in ("panel", "window"):
+        geometry = both_after.get(f"{surface}Scrollbar", {})
+        if (
+            geometry.get("scrollable") is not True
+            or not 0 < geometry.get("headerRight", 0) < geometry.get("scrollbarLeft", 0)
+            or not 0 < geometry.get("rowRight", 0) < geometry.get("scrollbarLeft", 0)
+            or not geometry.get("scrollbarLeft", 0) < geometry.get("viewWidth", 0)
+        ):
+            raise ValueError(f"{surface} controls overlap the scrollbar: {geometry}")
+
     label_short = read("bar-label-short")
     label_long = read("bar-label-long")
     if (

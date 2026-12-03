@@ -30,6 +30,7 @@ Column {
       model: quick.chips
       Button {
         required property var modelData
+        width: Math.min(implicitWidth, parent.width)
         // nf-fa-star / nf-fa-clock_o
         text: (modelData.star ? " " : " ") + modelData.chip.name
         selected: modelData.chip.active === true

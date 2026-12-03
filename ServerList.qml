@@ -35,10 +35,12 @@ ListView {
   readonly property var pickedProvider: inWindow && host.rowsLayout !== "tree" && host.providerFilter !== ""
     ? host.providerInfo(host.providerFilter) : null
 
+  // Keep controls out of the scrollbar's input area, even before it becomes visible.
+  contentWidth: Math.max(0, width - scrollBar.width - Style.space(8))
   model: active ? host.serverRows.length : 0
   delegate: ServerRow {
     required property int index
-    width: list.width
+    width: list.contentWidth
     // ListView (unlike the old Column) doesn't fall back to implicitHeight
     height: implicitHeight
     host: list.host
@@ -51,7 +53,10 @@ ListView {
   clip: true
   boundsBehavior: Flickable.StopAtBounds
   interactive: contentHeight > height
-  ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+  ScrollBar.vertical: ScrollBar {
+    id: scrollBar
+    policy: ScrollBar.AsNeeded
+  }
 
   // Typing stays local to the field; Enter applies the filter (the only
   // model rebuild while the field is focused — no more typed characters
@@ -161,7 +166,7 @@ ListView {
   // begin below it. Gap math: the view adds `spacing` (2) after the header;
   // the old Column had 12 around the list.
   header: Item {
-    width: list.width
+    width: list.contentWidth
     height: head.implicitHeight + Style.space(12) - list.spacing
   }
 
@@ -173,7 +178,7 @@ ListView {
     parent: list.contentItem
     y: list.headerItem ? list.headerItem.y : 0
     z: 1  // above the spacer and freshly created delegates
-    width: list.width
+    width: list.contentWidth
     spacing: Style.space(12)
 
     Loader {
@@ -296,7 +301,7 @@ ListView {
   }
 
   footer: Item {
-    width: list.width
+    width: list.contentWidth
     height: list.tail ? foot.implicitHeight + Style.space(12) - list.spacing : 0
 
     Column {

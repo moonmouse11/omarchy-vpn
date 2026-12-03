@@ -175,6 +175,8 @@ probe = '''
         barButtonWidth: button.width,
         panelCardX: panel.cardOrigin.x,
         panelContentWidth: panel.contentWidth,
+        panelScrollbar: panelList.auditScrollbarLayout(),
+        windowScrollbar: appWindow.locations.auditScrollbarLayout(),
         commands: auditCommands
       })
     }
@@ -314,6 +316,16 @@ assert sl.count(delegate_anchor) == 1
 sl = sl.replace(
     list_anchor,
     list_anchor
+    + '''
+  function auditScrollbarLayout() {
+    var bar = list.ScrollBar.vertical
+    var row = list.itemAtIndex(list.indexAt(0, list.contentY + list.height / 2))
+    var right = row ? row.x + row.width : 0
+    return { scrollable: list.contentHeight > list.height,
+      headerRight: head.x + head.width, rowRight: right,
+      scrollbarLeft: bar.mapToItem(list, 0, 0).x, viewWidth: list.width }
+  }
+'''
     + '\n  property bool auditCountDelegates: false'
     + '\n  property int auditDelegateCreates: 0'
     + '\n  function auditDelegateCreated() {'
